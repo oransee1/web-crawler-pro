@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pandas as pd
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -388,7 +390,36 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right_panel)
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 6)
-        root_layout.addWidget(splitter, stretch=1)
+
+        # 2-2. 하단 크롤링 태그 로그 창 (Log Panel)
+        log_panel = QWidget()
+        log_layout = QVBoxLayout(log_panel)
+        log_layout.setContentsMargins(0, 4, 0, 0)
+        log_layout.setSpacing(6)
+
+        log_header = QHBoxLayout()
+        log_title = QLabel("크롤링 태그 로그 (수집된 태그 및 셀렉터 기록)")
+        log_title.setObjectName("sectionTitle")
+        self.clear_log_btn = QPushButton("로그 지우기")
+        self.clear_log_btn.clicked.connect(self._on_clear_log_clicked)
+        log_header.addWidget(log_title)
+        log_header.addStretch()
+        log_header.addWidget(self.clear_log_btn)
+        log_layout.addLayout(log_header)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("logView")
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(5000)
+        self.log_view.setPlaceholderText("웹페이지 분석 및 크롤링 시 사용된 HTML 태그/셀렉터 로그가 여기에 기록됩니다.")
+        log_layout.addWidget(self.log_view)
+
+        main_v_splitter = QSplitter(Qt.Orientation.Vertical)
+        main_v_splitter.addWidget(splitter)
+        main_v_splitter.addWidget(log_panel)
+        main_v_splitter.setStretchFactor(0, 7)
+        main_v_splitter.setStretchFactor(1, 3)
+        root_layout.addWidget(main_v_splitter, stretch=1)
 
         # 3. 하단 상태 및 내보내기 바 (Bottom Bar)
         bottom_bar = QHBoxLayout()
@@ -452,6 +483,15 @@ class MainWindow(QMainWindow):
                 border: 1px solid #d0d7de;
                 border-radius: 6px;
                 gridline-color: #eaeef2;
+            }
+            QPlainTextEdit#logView {
+                background-color: #ffffff;
+                border: 1px solid #d0d7de;
+                border-radius: 6px;
+                padding: 6px;
+                font-family: Consolas, 'Malgun Gothic', monospace;
+                font-size: 12px;
+                color: #1f2328;
             }
             QHeaderView::section {
                 background-color: #f0f3f6;
@@ -569,6 +609,16 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         self.url_input.setFocus()
 
+    def _append_log(self, message: str) -> None:
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.log_view.appendPlainText(f"[{timestamp}] {message}")
+        scrollbar = self.log_view.verticalScrollBar()
+        if scrollbar is not None:
+            scrollbar.setValue(scrollbar.maximum())
+
+    def _on_clear_log_clicked(self) -> None:
+        self.log_view.clear()
+
     def _on_analyze_clicked(self) -> None:
         url = self.url_input.text().strip()
         if not url:
@@ -643,6 +693,30 @@ class MainWindow(QMainWindow):
                 f"{query_prefix}[{engine_badge}] 구조 분석 완료: {item_count}개 아이템, {len(fields)}개 항목 감지"
             )
 
+        self._append_log(
+            f"[구조 분석 완료] URL: {self._analyzed_url} | 엔진: {engine_badge} | "
+            f"컨테이너: {self._container_selector or '-'} ({item_count}개 아이템)"
+        )
+        hierarchy = result.get("hierarchy") or ("미분류", "", "")
+        sub_link_count = result.get("sub_link_count", 0)
+        structure_type = result.get("structure_type", "single")
+        hier_text = " > ".join(p for p in hierarchy if p and p != "미분류") or "미분류"
+        if structure_type == "multi":
+            self._append_log(
+                f"  - [계층 구조 판별] 복합 계층 (경로: {hier_text} | 서브링크 {sub_link_count}개 감지 → '카테고리→서브 크롤링' 또는 현재 페이지 크롤링 가능)"
+            )
+        else:
+            self._append_log(
+                f"  - [계층 구조 판별] 단일 계층 (경로: {hier_text} → '2. 선택 항목 크롤링 실행'으로 바로 수집 가능)"
+            )
+        for field in fields:
+            f_name = str(field.get("field_name", "")).strip() or "항목"
+            t_name = str(field.get("tag_name", "")).strip()
+            sel = str(field.get("selector", "")).strip() or "(컨테이너 자체)"
+            attr = str(field.get("attr", "text")).strip() or "text"
+            tag_prefix = f"<{t_name}> " if t_name else ""
+            self._append_log(f"  - 감지 태그 [{f_name}]: {tag_prefix}{sel} [{attr}]")
+
     def _populate_fields_table(self, fields: list[dict]) -> None:
         self.fields_table.setRowCount(0)
         for field in fields:
@@ -655,6 +729,7 @@ class MainWindow(QMainWindow):
             chk_item.setData(
                 Qt.ItemDataRole.UserRole,
                 {
+                    "tag_name": field.get("tag_name", ""),
                     "selector": field.get("selector", ""),
                     "attr": field.get("attr", "text"),
                 },
@@ -700,6 +775,7 @@ class MainWindow(QMainWindow):
             selected.append(
                 {
                     "field_name": field_name,
+                    "tag_name": meta.get("tag_name", ""),
                     "selector": meta.get("selector", ""),
                     "attr": meta.get("attr", "text"),
                 }
@@ -730,6 +806,7 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         self._scrape_worker.progress_signal.connect(self.progress_bar.setValue)
+        self._scrape_worker.log_signal.connect(self._append_log)
         self._scrape_worker.finished_signal.connect(self._on_scrape_finished)
         self._scrape_worker.error_signal.connect(self._on_worker_error)
         self._scrape_worker.start()
@@ -774,6 +851,7 @@ class MainWindow(QMainWindow):
         )
         self._deep_worker.status_signal.connect(self.status_label.setText)
         self._deep_worker.progress_signal.connect(self.progress_bar.setValue)
+        self._deep_worker.log_signal.connect(self._append_log)
         self._deep_worker.finished_signal.connect(self._on_deep_crawl_finished)
         self._deep_worker.error_signal.connect(self._on_worker_error)
         self._deep_worker.start()
@@ -851,6 +929,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.status_label.setText("오류 발생")
+        self._append_log(f"[오류] {message}")
         self._set_busy(False)
         QMessageBox.critical(self, "작업 오류", message)
 

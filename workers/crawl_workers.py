@@ -37,6 +37,59 @@ class AnalyzeWorker(QThread):
         self.cached_raw_html = cached_raw_html
         self.model_name = model_name or DEFAULT_MODEL
 
+    def _crawl_single_level_page(
+        self,
+        page_url: str,
+        page_html: str,
+        major_cat: str,
+        mid_cat: str,
+        sub_cat: str,
+    ) -> list[dict[str, str]]:
+        """서브페이지 링크가 없는 단일 계층 페이지를 직접 분석·크롤링합니다."""
+        cleaned = clean_html_for_analysis(page_html)
+        analysis = analyze_page_structure(
+            cleaned_html=cleaned,
+            base_url=page_url,
+            model_name=self.model_name,
+            search_query=self.sub_query,
+        )
+        container_sel = analysis.get("container_selector") or ""
+        fields = analysis.get("fields") or []
+        if not container_sel or not fields:
+            self.log_signal.emit(f"  - [단일 계층] {page_url}에서 추출 가능한 구조를 찾지 못했습니다.")
+            return []
+
+        self.log_signal.emit(f"[단일 계층 태그 확정] 컨테이너: {container_sel}")
+        for f in fields:
+            f_name = f.get("field_name", "항목")
+            t_name = str(f.get("tag_name", "")).strip()
+            sel = str(f.get("selector", "")).strip() or "(컨테이너 자체)"
+            attr = str(f.get("attr", "text")).strip() or "text"
+            tag_prefix = f"<{t_name}> " if t_name else ""
+            self.log_signal.emit(f"  - 확정 태그 [{f_name}]: {tag_prefix}{sel} [{attr}]")
+
+        extracted = extract_items(
+            html=page_html,
+            container_selector=container_sel,
+            selected_fields=fields,
+            base_url=page_url,
+        )
+        normalized_rows = [self._normalize_review_row(r, self.sub_query) for r in extracted]
+        results: list[dict[str, str]] = []
+        for nr in normalized_rows:
+            merged = {
+                "대분류": major_cat or "단일계층",
+                "중분류": mid_cat,
+                "소분류": sub_cat,
+            }
+            merged.update(nr)
+            results.append(merged)
+
+        self.log_signal.emit(
+            f"  - [단일 계층 수집 완료] {page_url} → {len(results)}건 추출 (컨테이너: {container_sel})"
+        )
+        return results
+
     def run(self) -> None:
         try:
             if self.cached_raw_html:
@@ -66,6 +119,17 @@ class AnalyzeWorker(QThread):
             analysis["raw_html"] = raw_html
             analysis["url"] = self.url
             analysis["search_query"] = self.search_query
+            try:
+                hierarchy = resolve_category_hierarchy("", raw_html, self.url)
+                sub_links = extract_subpage_links(raw_html, self.url, max_items=20)
+                analysis["hierarchy"] = hierarchy
+                analysis["sub_link_count"] = len(sub_links)
+                has_multi_hierarchy = bool(sub_links) or bool(hierarchy[1] or hierarchy[2])
+                analysis["structure_type"] = "multi" if has_multi_hierarchy else "single"
+            except Exception:
+                analysis["hierarchy"] = ("미분류", "", "")
+                analysis["sub_link_count"] = 0
+                analysis["structure_type"] = "single"
             self.finished_signal.emit(analysis)
         except Exception as exc:
             self.error_signal.emit(f"페이지 분석 중 오류가 발생했습니다: {exc}")
@@ -75,6 +139,7 @@ class ScrapeWorker(QThread):
     """선택된 항목 기준으로 전체 데이터를 파싱하는 비동기 워커."""
 
     progress_signal = pyqtSignal(int)
+    log_signal = pyqtSignal(str)
     finished_signal = pyqtSignal(object)
     error_signal = pyqtSignal(str)
 
@@ -96,8 +161,72 @@ class ScrapeWorker(QThread):
         self.headless = headless
         self.scroll_count = scroll_count
 
+    def _crawl_single_level_page(
+        self,
+        page_url: str,
+        page_html: str,
+        major_cat: str,
+        mid_cat: str,
+        sub_cat: str,
+    ) -> list[dict[str, str]]:
+        """서브페이지 링크가 없는 단일 계층 페이지를 직접 분석·크롤링합니다."""
+        cleaned = clean_html_for_analysis(page_html)
+        analysis = analyze_page_structure(
+            cleaned_html=cleaned,
+            base_url=page_url,
+            model_name=self.model_name,
+            search_query=self.sub_query,
+        )
+        container_sel = analysis.get("container_selector") or ""
+        fields = analysis.get("fields") or []
+        if not container_sel or not fields:
+            self.log_signal.emit(f"  - [단일 계층] {page_url}에서 추출 가능한 구조를 찾지 못했습니다.")
+            return []
+
+        self.log_signal.emit(f"[단일 계층 태그 확정] 컨테이너: {container_sel}")
+        for f in fields:
+            f_name = f.get("field_name", "항목")
+            t_name = str(f.get("tag_name", "")).strip()
+            sel = str(f.get("selector", "")).strip() or "(컨테이너 자체)"
+            attr = str(f.get("attr", "text")).strip() or "text"
+            tag_prefix = f"<{t_name}> " if t_name else ""
+            self.log_signal.emit(f"  - 확정 태그 [{f_name}]: {tag_prefix}{sel} [{attr}]")
+
+        extracted = extract_items(
+            html=page_html,
+            container_selector=container_sel,
+            selected_fields=fields,
+            base_url=page_url,
+        )
+        normalized_rows = [self._normalize_review_row(r, self.sub_query) for r in extracted]
+        results: list[dict[str, str]] = []
+        for nr in normalized_rows:
+            merged = {
+                "대분류": major_cat or "단일계층",
+                "중분류": mid_cat,
+                "소분류": sub_cat,
+            }
+            merged.update(nr)
+            results.append(merged)
+
+        self.log_signal.emit(
+            f"  - [단일 계층 수집 완료] {page_url} → {len(results)}건 추출 (컨테이너: {container_sel})"
+        )
+        return results
+
     def run(self) -> None:
         try:
+            self.log_signal.emit(
+                f"[크롤링 시작] URL: {self.url} | 컨테이너 태그: {self.container_selector}"
+            )
+            for field in self.selected_fields:
+                f_name = field.get("field_name", "항목")
+                t_name = str(field.get("tag_name", "")).strip()
+                sel = str(field.get("selector", "")).strip() or "(컨테이너 자체)"
+                attr = str(field.get("attr", "text")).strip() or "text"
+                tag_prefix = f"<{t_name}> " if t_name else ""
+                self.log_signal.emit(f"  - 대상 태그 [{f_name}]: {tag_prefix}{sel} [{attr}]")
+
             html = self.raw_html
             if not html:
                 html = fetch_rendered_html(
@@ -113,6 +242,20 @@ class ScrapeWorker(QThread):
                 base_url=self.url,
                 progress_callback=self.progress_signal.emit,
             )
+
+            total_rows = len(rows)
+            self.log_signal.emit(f"[크롤링 완료] 총 {total_rows}건 추출")
+            for field in self.selected_fields:
+                f_name = field.get("field_name", "항목")
+                t_name = str(field.get("tag_name", "")).strip()
+                sel = str(field.get("selector", "")).strip() or "(컨테이너 자체)"
+                attr = str(field.get("attr", "text")).strip() or "text"
+                tag_prefix = f"<{t_name}> " if t_name else ""
+                filled = sum(1 for r in rows if str(r.get(f_name, "")).strip())
+                self.log_signal.emit(
+                    f"  - 결과 [{f_name}] ({tag_prefix}{sel} [{attr}]): {filled}/{total_rows}건 수집"
+                )
+
             self.finished_signal.emit(rows)
         except Exception as exc:
             self.error_signal.emit(f"데이터 크롤링 중 오류가 발생했습니다: {exc}")
@@ -123,6 +266,7 @@ class DeepCrawlWorker(QThread):
 
     status_signal = pyqtSignal(str)
     progress_signal = pyqtSignal(int)
+    log_signal = pyqtSignal(str)
     finished_signal = pyqtSignal(object)
     error_signal = pyqtSignal(str)
 
@@ -230,6 +374,59 @@ class DeepCrawlWorker(QThread):
             normalized.update(extra)
         return normalized
 
+    def _crawl_single_level_page(
+        self,
+        page_url: str,
+        page_html: str,
+        major_cat: str,
+        mid_cat: str,
+        sub_cat: str,
+    ) -> list[dict[str, str]]:
+        """서브페이지 링크가 없는 단일 계층 페이지를 직접 분석·크롤링합니다."""
+        cleaned = clean_html_for_analysis(page_html)
+        analysis = analyze_page_structure(
+            cleaned_html=cleaned,
+            base_url=page_url,
+            model_name=self.model_name,
+            search_query=self.sub_query,
+        )
+        container_sel = analysis.get("container_selector") or ""
+        fields = analysis.get("fields") or []
+        if not container_sel or not fields:
+            self.log_signal.emit(f"  - [단일 계층] {page_url}에서 추출 가능한 구조를 찾지 못했습니다.")
+            return []
+
+        self.log_signal.emit(f"[단일 계층 태그 확정] 컨테이너: {container_sel}")
+        for f in fields:
+            f_name = f.get("field_name", "항목")
+            t_name = str(f.get("tag_name", "")).strip()
+            sel = str(f.get("selector", "")).strip() or "(컨테이너 자체)"
+            attr = str(f.get("attr", "text")).strip() or "text"
+            tag_prefix = f"<{t_name}> " if t_name else ""
+            self.log_signal.emit(f"  - 확정 태그 [{f_name}]: {tag_prefix}{sel} [{attr}]")
+
+        extracted = extract_items(
+            html=page_html,
+            container_selector=container_sel,
+            selected_fields=fields,
+            base_url=page_url,
+        )
+        normalized_rows = [self._normalize_review_row(r, self.sub_query) for r in extracted]
+        results: list[dict[str, str]] = []
+        for nr in normalized_rows:
+            merged = {
+                "대분류": major_cat or "단일계층",
+                "중분류": mid_cat,
+                "소분류": sub_cat,
+            }
+            merged.update(nr)
+            results.append(merged)
+
+        self.log_signal.emit(
+            f"  - [단일 계층 수집 완료] {page_url} → {len(results)}건 추출 (컨테이너: {container_sel})"
+        )
+        return results
+
     def run(self) -> None:
         try:
             all_rows: list[dict[str, str]] = []
@@ -245,6 +442,9 @@ class DeepCrawlWorker(QThread):
                 cat_url = entry["url"]
                 cat_label = entry.get("category", "").strip()
                 self.status_signal.emit(f"[{cat_idx}/{total_cats}] 카테고리 로딩 중: {cat_label or cat_url}")
+                self.log_signal.emit(
+                    f"[카테고리 {cat_idx}/{total_cats}] {cat_label or '(자동)'} | URL: {cat_url}"
+                )
 
                 cat_html = fetch_rendered_html(
                     url=cat_url,
@@ -264,8 +464,26 @@ class DeepCrawlWorker(QThread):
                     max_items=self.max_items_per_category,
                 )
                 if not sub_links:
-                    self.status_signal.emit(f"[{display_cat}] 상세 상품 링크를 찾지 못해 건너뜁니다.")
+                    self.status_signal.emit(
+                        f"[{display_cat}] 단일 계층 페이지로 판별 → 현재 페이지 직접 크롤링 중..."
+                    )
+                    self.log_signal.emit(
+                        f"  - [{display_cat}] 구조 판별: 단일 계층 (서브링크 없음) → 현재 페이지 직접 수집"
+                    )
+                    single_rows = self._crawl_single_level_page(
+                        page_url=cat_url,
+                        page_html=cat_html,
+                        major_cat=major_cat,
+                        mid_cat=mid_cat,
+                        sub_cat=sub_cat,
+                    )
+                    all_rows.extend(single_rows)
+                    overall_pct = int((cat_idx / max(1, total_cats)) * 100)
+                    self.progress_signal.emit(min(100, overall_pct))
                     continue
+                self.log_signal.emit(
+                    f"  - [{display_cat}] 구조 판별: 복합 계층 (대>중>소: {display_cat} | 서브링크 {len(sub_links)}개)"
+                )
 
                 total_items = len(sub_links)
                 for item_idx, item_info in enumerate(sub_links, start=1):
@@ -316,8 +534,30 @@ class DeepCrawlWorker(QThread):
                         has_real_rating = (not wants_rating) or any(str(nr.get("별점", "")).strip() for nr in normalized_rows)
                         has_real_review = (not wants_review) or any(str(nr.get("리뷰내용", "")).strip() for nr in normalized_rows)
                         if not (has_real_rating and has_real_review):
+                            self.log_signal.emit(
+                                f"  - [스키마 재탐색] {sub_url} (유효 별점/리뷰 미검출, 다음 상품에서 재탐색)"
+                            )
                             cached_schema = None
                             continue
+                        self.log_signal.emit(
+                            f"[심층 크롤링 태그 확정] 컨테이너: {cached_schema['container_selector']}"
+                        )
+                        for f in cached_schema["fields"]:
+                            f_name = f.get("field_name", "항목")
+                            t_name = str(f.get("tag_name", "")).strip()
+                            sel = str(f.get("selector", "")).strip() or "(컨테이너 자체)"
+                            attr = str(f.get("attr", "text")).strip() or "text"
+                            tag_prefix = f"<{t_name}> " if t_name else ""
+                            self.log_signal.emit(f"  - 확정 태그 [{f_name}]: {tag_prefix}{sel} [{attr}]")
+
+                    tag_summary = ", ".join(
+                        f"{f.get('field_name', '항목')}({f.get('selector') or 'self'})"
+                        for f in cached_schema["fields"]
+                    )
+                    self.log_signal.emit(
+                        f"  - [서브페이지 {item_idx}/{total_items}] {sub_url} → {len(normalized_rows)}건 "
+                        f"(컨테이너: {cached_schema['container_selector']} | 태그: {tag_summary})"
+                    )
 
                     for nr in normalized_rows:
                         merged = {
